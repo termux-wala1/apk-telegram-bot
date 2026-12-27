@@ -2,6 +2,7 @@ import os
 import re
 import json
 import base64
+import threading
 import requests
 from flask import Flask, request, jsonify
 
@@ -13,6 +14,8 @@ GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "termux-wala1/devine-bot")
 BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 WORKFLOW_FILE = os.environ.get("WORKFLOW_FILE", "build-apk.yml")
+OWNER_ID = os.environ.get("OWNER_ID", "")              # tumhari Telegram ID
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # koi bhi lamba random word
 
 MAIN_KT_PATH = "app/src/main/java/dev/aimkit/MainActivity.kt"
 MAIN_XML_PATH = "app/src/main/res/layout/activity_main.xml"
@@ -20,84 +23,115 @@ MAIN_XML_PATH = "app/src/main/res/layout/activity_main.xml"
 PRIMARY_MODEL = "qwen/qwen-2.5-coder-32b-instruct"
 FALLBACK_MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free"
 
+CHAT_PROMPT = (
+    "You are a coding assistant for a beginner. Reply in the user's language. "
+    "Answer questions in plain words. No code unless the user asks for it. "
+    "If the user wants an app, ask 2-3 short questions about features and screens. "
+    "When the idea is clear, summarise it and tell them to send /build."
+)
+
+BUILD_PROMPT = (
+    "Build the Android app discussed in this conversation, with every feature "
+    "the user asked for. Return ONLY valid JSON with keys 'kotlin' and 'xml'. "
+    "Kotlin must use package dev.aimkit and AppCompatActivity. "
+    "Every view id used in Kotlin must exist in the XML. No markdown fences."
+)
+
+history = {}  # restart hone par khali ho jati hai
+
 
 def tg_send(chat_id, text):
-    requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-        json={"chat_id": chat_id, "text": text[:4000]},
-        timeout=20,
-    )
+    for i in range(0, len(text), 4000):
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text[i:i + 4000]},
+            timeout=20,
+        )
 
 
-def call_openrouter(prompt):
-    system_msg = (
-        "Return ONLY valid JSON with keys 'kotlin' and 'xml'. "
-        "Kotlin must use package dev.aimkit and AppCompatActivity. "
-        "No markdown fences."
+def ask_model(model, messages):
+    res = requests.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
+        json={"model": model, "messages": messages, "temperature": 0.2},
+        timeout=90,
     )
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    res.raise_for_status()
+    return res.json()["choices"][0]["message"]["content"].strip()
+
+
+def chat_reply(messages):
     for model in (PRIMARY_MODEL, FALLBACK_MODEL):
         try:
-            res = requests.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": 0.2,
-                },
-                timeout=60,
-            )
-            if res.status_code == 200:
-                raw = res.json()["choices"][0]["message"]["content"].strip()
-                raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-                data = json.loads(raw)
-                if "kotlin" in data and "xml" in data:
-                    return data["kotlin"], data["xml"], model
-        except Exception:
-            continue
-    raise RuntimeError("OpenRouter models failed or returned invalid JSON.")
+            return ask_model(model, [{"role": "system", "content": CHAT_PROMPT}] + messages)
+        except Exception as e:
+            print(model, e)
+    raise RuntimeError("Dono models fail ho gaye.")
 
 
-def github_get_sha(path):
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}?ref={BRANCH}"
-    headers = {"Authorization": f"Bearer {GITHUB_TOKEN}"}
-    r = requests.get(url, headers=headers, timeout=20)
-    return r.json().get("sha") if r.status_code == 200 else None
+def generate_code(messages):
+    full = (
+        [{"role": "system", "content": BUILD_PROMPT}]
+        + messages
+        + [{"role": "user", "content": "Now return the JSON for this app."}]
+    )
+    for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+        try:
+            raw = ask_model(model, full)
+            raw = re.search(r"\{.*\}", raw, re.DOTALL).group(0)
+            data = json.loads(raw)
+            return data["kotlin"], data["xml"], model
+        except Exception as e:
+            print(model, e)
+    raise RuntimeError("Models fail hue ya JSON galat aaya. /build dobara bhejo.")
+
+
+def gh_headers():
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
 
 
 def github_put_file(path, content, message):
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
     payload = {
         "message": message,
         "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
         "branch": BRANCH,
     }
-    sha = github_get_sha(path)
-    if sha:
-        payload["sha"] = sha
-    r = requests.put(url, headers=headers, json=payload, timeout=30)
-    r.raise_for_status()
+    r = requests.get(f"{url}?ref={BRANCH}", headers=gh_headers(), timeout=20)
+    if r.status_code == 200:
+        payload["sha"] = r.json()["sha"]
+    requests.put(url, headers=gh_headers(), json=payload, timeout=30).raise_for_status()
 
 
 def trigger_workflow():
     url = f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
-    r = requests.post(url, headers=headers, json={"ref": BRANCH}, timeout=20)
-    r.raise_for_status()
+    requests.post(url, headers=gh_headers(), json={"ref": BRANCH}, timeout=20).raise_for_status()
+
+
+def handle(chat_id, text):
+    msgs = history.setdefault(chat_id, [])
+    try:
+        if text == "/build":
+            if not msgs:
+                tg_send(chat_id, "Pehle app ka idea batao, phir /build bhejo.")
+                return
+            tg_send(chat_id, "Code generate kar raha hoon...")
+            kt, xml, model = generate_code(msgs)
+            github_put_file(MAIN_KT_PATH, kt, f"bot: update MainActivity ({model})")
+            github_put_file(MAIN_XML_PATH, xml, f"bot: update layout ({model})")
+            trigger_workflow()
+            tg_send(chat_id, f"APK build start ho gaya ({model})\nhttps://github.com/{GITHUB_REPO}/actions")
+        else:
+            msgs.append({"role": "user", "content": text})
+            reply = chat_reply(msgs[-12:])
+            msgs.append({"role": "assistant", "content": reply})
+            del msgs[:-12]
+            tg_send(chat_id, reply)
+    except Exception as e:
+        tg_send(chat_id, f"Error: {e}")
 
 
 @app.get("/")
@@ -107,34 +141,28 @@ def health():
 
 @app.post("/webhook")
 def webhook():
+    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        return "forbidden", 403
+
     data = request.get_json(silent=True) or {}
-    msg = data.get("message") or data.get("edited_message")
+    msg = data.get("message")
     if not msg:
         return jsonify({"ok": True})
 
     chat_id = msg["chat"]["id"]
+    user_id = str(msg.get("from", {}).get("id", ""))
     text = (msg.get("text") or "").strip()
 
-    if text in ("/start", "/help"):
-        tg_send(chat_id, "App ka idea bhejo (jaise: Counter app with + and - buttons). Main Kotlin + XML update karke APK build trigger kar dunga.")
-        return jsonify({"ok": True})
-
-    if not text:
-        return jsonify({"ok": True})
-
-    tg_send(chat_id, "Code generate kar raha hoon...")
-    try:
-        kt_code, xml_code, model_used = call_openrouter(text)
-        github_put_file(MAIN_KT_PATH, kt_code, f"bot: update MainActivity ({model_used})")
-        github_put_file(MAIN_XML_PATH, xml_code, f"bot: update layout ({model_used})")
-        trigger_workflow()
-        tg_send(
-            chat_id,
-            f"Files update ho gayi ({model_used}) aur APK build start ho gaya!\n"
-            f"Check: https://github.com/{GITHUB_REPO}/actions",
-        )
-    except Exception as e:
-        tg_send(chat_id, f"Error: {e}")
+    if user_id != OWNER_ID:
+        tg_send(chat_id, f"Private bot. Tumhari ID: {user_id}")
+    elif text in ("/start", "/help"):
+        tg_send(chat_id, "Sawaal pucho ya app idea batao.\n/build = APK banao\n/new = nayi baat shuru")
+    elif text == "/new":
+        history.pop(chat_id, None)
+        tg_send(chat_id, "Theek hai, naya idea batao.")
+    elif text:
+        # background me chalao, warna Telegram same message dobara bhejta hai
+        threading.Thread(target=handle, args=(chat_id, text), daemon=True).start()
 
     return jsonify({"ok": True})
 
@@ -142,3 +170,4 @@ def webhook():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+    
