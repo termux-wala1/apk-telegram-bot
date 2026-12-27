@@ -9,7 +9,8 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
+API_KEY = os.environ.get("API_KEY") or os.environ["OPENROUTER_API_KEY"]
+API_URL = os.environ.get("API_URL", "https://openrouter.ai/api/v1/chat/completions")
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "termux-wala1/devine-bot")
 BRANCH = os.environ.get("GITHUB_BRANCH", "main")
@@ -22,7 +23,7 @@ MAIN_XML_PATH = "app/src/main/res/layout/activity_main.xml"
 
 PRIMARY_MODEL = os.environ.get("MODEL", "qwen/qwen-2.5-coder-32b-instruct")
 MANIFEST_PATH = "app/src/main/AndroidManifest.xml"
-FALLBACK_MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free"
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
 
 CHAT_PROMPT = (
     "You are a coding assistant for a beginner. Reply in the user's language. "
@@ -62,22 +63,25 @@ def tg_send(chat_id, text):
 
 def ask_model(model, messages):
     res = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
+        API_URL,
+        headers={"Authorization": f"Bearer {API_KEY}"},
         json={"model": model, "messages": messages, "temperature": 0.2},
         timeout=240,
     )
-    res.raise_for_status()
+    if res.status_code != 200:
+        raise RuntimeError(f"{res.status_code}: {res.text[:300]}")
     return res.json()["choices"][0]["message"]["content"].strip()
 
 
 def chat_reply(messages):
+    last = ""
     for model in (PRIMARY_MODEL, FALLBACK_MODEL):
         try:
             return ask_model(model, [{"role": "system", "content": CHAT_PROMPT}] + messages)
         except Exception as e:
-            print(model, e)
-    raise RuntimeError("Dono models fail ho gaye.")
+            last = f"{model} -> {e}"
+            print(last, flush=True)
+    raise RuntimeError(f"Dono models fail ho gaye. {last}")
 
 
 def generate_code(messages):
